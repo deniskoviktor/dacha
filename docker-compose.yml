@@ -55,11 +55,26 @@ services:
     volumes:
       - ./backups:/backups
     entrypoint: ["/bin/sh", "-c"]
+    # Копия раз в день после BACKUP_HOUR (по умолчанию 03:00), проверка каждые 10 минут.
+    # После перезагрузки NAS контейнер может стартовать раньше базы (depends_on действует только при compose up) —
+    # поэтому ждём pg_isready, пустую/неудачную копию не оставляем и повторяем через 10 минут.
     command:
       - |
         while true; do
-          f=/backups/dacha_$$(date +%Y-%m-%d_%H%M).sql.gz
-          pg_dump --no-owner | gzip > "$$f" && echo "Копия: $$f"
-          find /backups -name 'dacha_*.sql.gz' -mtime +30 -delete
-          sleep 86400
+          d=$$(date +%Y-%m-%d)
+          if [ "$$(date +%H)" -ge "$${BACKUP_HOUR:-3}" ] && ! ls /backups/dacha_$${d}_[0-9][0-9][0-9][0-9].sql.gz >/dev/null 2>&1; then
+            if pg_isready -q -t 5; then
+              f=/backups/dacha_$$(date +%Y-%m-%d_%H%M).sql.gz
+              if pg_dump --no-owner > /tmp/dump.sql && grep -q 'CREATE TABLE' /tmp/dump.sql && gzip -c /tmp/dump.sql > "$$f.tmp"; then
+                mv "$$f.tmp" "$$f"; echo "Копия: $$f ($$(wc -c < "$$f") байт)"
+              else
+                rm -f "$$f.tmp"; echo "$$(date '+%F %T') ОШИБКА копии — повтор через 10 минут"
+              fi
+              rm -f /tmp/dump.sql
+              find /backups -name 'dacha_*.sql.gz' -mtime +30 -delete
+            else
+              echo "$$(date '+%F %T') база ещё не готова — повтор через 10 минут"
+            fi
+          fi
+          sleep 600
         done
